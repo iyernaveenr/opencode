@@ -18,6 +18,7 @@ MODELS_FIXTURE="$REPO_DIR/packages/opencode/test/tool/fixtures/models-api.json"
 RUN_DIR="/tmp/oc-desktop"
 PID_FILE="$RUN_DIR/desktop.pid"
 LOG_FILE="$RUN_DIR/desktop.log"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
 
 # make sure bun is findable even from a non-login shell
 export PATH="$HOME/.bun/bin:$PATH"
@@ -41,6 +42,7 @@ Notes:
   * Uses your source clone (bun dev). No prebuilt binary is ever installed or used.
   * Launches even offline (local model catalog + sandbox flag are set for you).
   * App logs go to /tmp/oc-desktop/desktop.log  (tail -f to watch).
+  * `start` refuses to run while the opencode data folder is a link to an unmounted drive.
   * Ollama is a shared system service -- `quit` stops it, which also affects anything
     else using it (e.g. Open WebUI). Use `quit-keep-ollama` to leave it running.
 USAGE
@@ -51,6 +53,11 @@ desktop_running() {
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null)"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# The data folder may be a link to another drive; false only when that link dangles.
+data_dir_ready() {
+  [ ! -L "$DATA_DIR" ] || [ -e "$DATA_DIR" ]
 }
 
 ensure_ollama() {
@@ -67,6 +74,12 @@ start() {
   if desktop_running; then
     log "Desktop already running (PID $(cat "$PID_FILE")). Run 'quit' first."
     return 0
+  fi
+  if ! data_dir_ready; then
+    log "NOT starting: the opencode data folder is on a drive that is not mounted."
+    log "  $DATA_DIR -> $(readlink "$DATA_DIR")"
+    log "Mount that drive (open it in Files), then run 'start' again."
+    return 1
   fi
   ensure_ollama
   log "Launching opencode desktop dev build (from source)..."
