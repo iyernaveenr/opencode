@@ -19,7 +19,8 @@ export function SessionFindBar(props: { controller: SessionFindController; more:
       <div
         data-component="session-find-bar"
         role="search"
-        class="absolute top-2 right-4 z-30 flex items-center gap-1 rounded-md border border-border-weak-base bg-background-stronger pl-2 pr-1 py-1 shadow-md"
+        // top-14 clears the sticky 48px session title, which otherwise paints over the bar.
+        class="absolute top-14 right-4 z-40 flex max-w-[calc(100%-2rem)] items-center gap-1 rounded-md border border-border-weak-base bg-background-stronger pl-2 pr-1 py-1 shadow-md"
       >
         <input
           ref={find.setInput}
