@@ -42,7 +42,7 @@ Usage:
 
 Notes:
   * On the phone: open the printed address, user name "opencode", your password.
-    The first time, tap "Add project" and pick your project folder.
+    The first time, add your project folder ('start' and 'status' print how).
   * Anyone on the same network can reach the port, but nothing works without the password.
   * Traffic is plain http: use it on your home Wi-Fi only, and 'quit' elsewhere.
   * It is a second opencode process on the same data as the desktop app: do not run the
@@ -66,6 +66,24 @@ running() {
 }
 
 bound_url() { grep -a -o 'http://[0-9.]*:[0-9]*' "$LOG_FILE" 2>/dev/null | tail -1; }
+
+# A fresh browser has no projects, and sessions show only under the exact folder they were started in.
+project_hint() {
+  log "  First time only: tap 'Add project', type the folder's path in the search box,"
+  log "  then tap that row. A tap picks a folder (it does not open it), and typing only"
+  log "  the folder's name finds nothing."
+  local rows row
+  rows="$(sqlite3 -readonly "$DATA_DIR/opencode.db" \
+    "select directory || '   (' || count(*) || ' sessions)' from session where parent_id is null and time_archived is null group by directory order by max(time_updated) desc limit 3" 2>/dev/null)"
+  [ -n "$rows" ] || return 0
+  log "  Your sessions are in:"
+  while IFS= read -r row; do
+    case "$row" in
+      "$HOME"/*) row="~${row#"$HOME"}" ;;
+    esac
+    log "    $row"
+  done <<<"$rows"
+}
 
 # The phone copy must be the same code as this build: older code must never open newer data.
 in_sync() {
@@ -207,7 +225,7 @@ start() {
   log "Ready."
   log "  On your phone (same Wi-Fi) open:  http://$ip:$PORT"
   log "  User name: opencode      Password: the one you chose"
-  log "  First time only: tap 'Add project' and pick your project folder."
+  project_hint
   log "  Stop it with:  $0 quit"
 }
 
@@ -233,6 +251,7 @@ stop_server() {
 status() {
   if running; then
     log "Running (PID $(cat "$PID_FILE")) at $(bound_url)"
+    project_hint
   else
     log "Not running."
   fi
