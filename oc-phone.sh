@@ -13,14 +13,18 @@
 
 # --- paths / config ---
 REPO_DIR="$HOME/opencode"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 PHONE_DIR="${OC_PHONE_DIR:-/media/nibu/ext4_data/opencode_v1_web}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+# where the desktop dev build keeps its window state (open tabs, active tab)
+DESKTOP_STATE_DIR="${OC_PHONE_DESKTOP_STATE:-$HOME/.config/ai.opencode.desktop.dev}"
 RUN_DIR="${OC_PHONE_STATE:-$HOME/.local/state/oc-phone}"
 PASSWORD_FILE="$RUN_DIR/password"
 PID_FILE="$RUN_DIR/server.pid"
 LOG_FILE="$RUN_DIR/server.log"
 PORT="${OC_PHONE_PORT:-4096}"
 UI_MAP="$PHONE_DIR/packages/opencode/node_modules/opencode-web-ui.gen.ts"
+LANDING="$PHONE_DIR/packages/app/dist/oc-phone.js"
 
 # make sure bun is findable even from a non-login shell
 export PATH="$HOME/.bun/bin:$PATH"
@@ -42,7 +46,8 @@ Usage:
 
 Notes:
   * On the phone: open the printed address, user name "opencode", your password.
-    The first time, add your project folder ('start' and 'status' print how).
+    It opens on the session that is active in the desktop app, with your project
+    folders already added. Reload the page to see what the desktop has done since.
   * Anyone on the same network can reach the port, but nothing works without the password.
   * Traffic is plain http: use it on your home Wi-Fi only, and 'quit' elsewhere.
   * It is a second opencode process on the same data as the desktop app: do not run the
@@ -67,22 +72,149 @@ running() {
 
 bound_url() { grep -a -o 'http://[0-9.]*:[0-9]*' "$LOG_FILE" 2>/dev/null | tail -1; }
 
-# A fresh browser has no projects, and sessions show only under the exact folder they were started in.
-project_hint() {
-  log "  First time only: tap 'Add project', type the folder's path in the search box,"
-  log "  then tap that row. A tap picks a folder (it does not open it), and typing only"
-  log "  the folder's name finds nothing."
-  local rows row
-  rows="$(sqlite3 -readonly "$DATA_DIR/opencode.db" \
-    "select directory || '   (' || count(*) || ' sessions)' from session where parent_id is null and time_archived is null group by directory order by max(time_updated) desc limit 3" 2>/dev/null)"
-  [ -n "$rows" ] || return 0
-  log "  Your sessions are in:"
-  while IFS= read -r row; do
-    case "$row" in
-      "$HOME"/*) row="~${row#"$HOME"}" ;;
-    esac
-    log "    $row"
-  done <<<"$rows"
+phone_hint() {
+  local id title
+  id="$(grep -a -o 'ses_[A-Za-z0-9]*' "$LANDING" 2>/dev/null | head -1)"
+  [ -n "$id" ] && title="$(sqlite3 -readonly "$DATA_DIR/opencode.db" "select title from session where id = '$id'" 2>/dev/null)"
+  log "  The phone opens on the desktop's active session${title:+: $title}"
+  log "  Your project folders are already added. Reload the page to see newer work."
+}
+
+# Writes dist/oc-phone.js, a small script the web page runs first. It adds the folders that
+# hold sessions as projects (a fresh browser has none) and, when the app is opened at its
+# root, goes to the session that is active in the desktop app.
+# With a PID argument it keeps the file current until that process is gone.
+landing() {
+  python3 - "$DESKTOP_STATE_DIR" "$DATA_DIR/opencode.db" "$LANDING" "${1:-0}" <<'PY'
+import glob, json, os, re, sqlite3, sys, time
+
+state_dir, db_path, out, parent = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+LOGIC = r"""
+;(function () {
+  var state = window.__OC_PHONE__ || {}
+  try {
+    var key = "opencode.global.dat:server"
+    var raw = localStorage.getItem(key)
+    var store = raw ? JSON.parse(raw) : {}
+    if (!store || typeof store !== "object" || Array.isArray(store)) store = {}
+    if (!store.projects || typeof store.projects !== "object" || Array.isArray(store.projects)) store.projects = {}
+    var local = Array.isArray(store.projects.local) ? store.projects.local : []
+    var closed = (store.recentlyClosed && store.recentlyClosed.local) || []
+    var wanted = state.projects || []
+    var holds = {}
+    ;(state.folders || wanted).forEach(function (dir) { holds[dir] = true })
+    var count = local.length
+    // The folder picker selects on tap, so a folder above the project is an easy mistake; it shows no sessions.
+    local = local.filter(function (project) {
+      var dir = project && project.worktree
+      if (!dir || holds[dir]) return true
+      var prefix = dir === "/" ? "/" : dir + "/"
+      return !wanted.some(function (target) { return target.indexOf(prefix) === 0 })
+    })
+    var changed = local.length !== count
+    wanted.forEach(function (dir) {
+      if (local.some(function (project) { return project && project.worktree === dir })) return
+      if (closed.indexOf(dir) !== -1) return
+      local.push({ worktree: dir, expanded: true })
+      changed = true
+    })
+    store.projects.local = local
+    if (changed) localStorage.setItem(key, JSON.stringify(store))
+  } catch (error) {}
+  try {
+    if (location.pathname === "/" && state.session) {
+      var server = btoa(location.origin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")
+      history.replaceState(null, "", "/server/" + server + "/session/" + state.session + location.search + location.hash)
+    }
+  } catch (error) {}
+})()
+"""
+
+
+def window_file():
+    files = glob.glob(os.path.join(state_dir, "opencode.window.*.dat"))
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def current():
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        session = None
+        path = window_file()
+        if path:
+            try:
+                recent = json.load(open(path)).get("tabs.recent")
+                if isinstance(recent, str):
+                    recent = json.loads(recent)
+                match = re.search(r"/session/(ses_[A-Za-z0-9]+)$", (recent or {}).get("key") or "")
+                if match and con.execute("select 1 from session where id = ? and time_archived is null", (match.group(1),)).fetchone():
+                    session = match.group(1)
+            except (OSError, ValueError, AttributeError):
+                pass
+        if session is None:
+            row = con.execute("select id from session where parent_id is null and time_archived is null order by time_updated desc limit 1").fetchone()
+            session = row[0] if row else None
+        folders = [row[0] for row in con.execute("select directory from session where parent_id is null and time_archived is null group by directory order by max(time_updated) desc limit 200")]
+        projects = folders[:3]
+        if session:
+            row = con.execute("select directory from session where id = ?", (session,)).fetchone()
+            if row and row[0] not in projects:
+                projects.insert(0, row[0])
+        return {"session": session, "projects": projects, "folders": folders}
+    finally:
+        con.close()
+
+
+def write(state):
+    text = "window.__OC_PHONE__ = " + json.dumps(state) + LOGIC
+    try:
+        if open(out).read() == text:
+            return
+    except OSError:
+        pass
+    temp = f"{out}.{os.getpid()}.tmp"
+    with open(temp, "w") as handle:
+        handle.write(text)
+    os.replace(temp, out)
+
+
+if parent == 0:
+    write(current())
+    sys.exit(0)
+
+seen, checked = None, 0.0
+while True:
+    try:
+        os.kill(parent, 0)
+    except OSError:
+        break
+    path = window_file()
+    stamp = (path, os.path.getmtime(path)) if path else None
+    if stamp != seen or time.time() - checked > 20:
+        try:
+            write(current())
+            seen, checked = stamp, time.time()
+        except (OSError, sqlite3.Error):
+            pass
+    time.sleep(2)
+PY
+}
+
+# The built page must load oc-phone.js before the app itself starts.
+patch_index() {
+  local index="$PHONE_DIR/packages/app/dist/index.html"
+  grep -q 'src="/oc-phone.js"' "$index" 2>/dev/null && return 0
+  python3 - "$index" <<'PY'
+import sys
+
+path = sys.argv[1]
+html = open(path).read()
+marker = '<script type="module"'
+if marker not in html:
+    sys.exit("no module script in " + path)
+open(path, "w").write(html.replace(marker, '<script src="/oc-phone.js"></script>\n    ' + marker, 1))
+PY
 }
 
 # The phone copy must be the same code as this build: older code must never open newer data.
@@ -163,8 +295,18 @@ refresh() {
     log "The web page build failed in $PHONE_DIR/packages/app."
     return 1
   fi
+  prepare_landing || return 1
   count="$(write_ui_map)" || return 1
   log "Phone copy now matches this build ($(git -C "$PHONE_DIR" rev-parse --short HEAD), $count web page files)."
+}
+
+# The landing file must exist and be listed in the map before the server starts.
+prepare_landing() {
+  if ! landing 0; then
+    log "Could not read which session is active on the desktop."
+    return 1
+  fi
+  patch_index
 }
 
 start() {
@@ -199,12 +341,18 @@ start() {
     log "NOT starting: port $PORT is already in use."
     return 1
   fi
+  prepare_landing || return 1
+  if ! grep -q '"oc-phone.js"' "$UI_MAP"; then
+    write_ui_map >/dev/null || return 1
+  fi
   log "Starting the phone server on http://$ip:$PORT ..."
   # setsid -> own session/process group so 'quit' can take down the whole tree
   # OPENCODE_DISABLE_CHANNEL_DB=1 -> the same opencode.db as the desktop app
+  # 'updater' keeps the landing file current; it runs in the same group and never sees the password
   OPENCODE_SERVER_PASSWORD="$(cat "$PASSWORD_FILE")" setsid env -u GIT_PAGER -u GIT_EDITOR -u COPILOT_AGENT \
     OPENCODE_DISABLE_CHANNEL_DB=1 MODELS_DEV_API_JSON="$PHONE_DIR/packages/opencode/test/tool/fixtures/models-api.json" \
-    bash -c 'cd "$1" && exec bun run src/index.ts serve --hostname "$2" --port "$3"' oc-phone "$PHONE_DIR/packages/opencode" "$ip" "$PORT" \
+    bash -c 'env -u OPENCODE_SERVER_PASSWORD "$4" updater $$ & cd "$1" && exec bun run src/index.ts serve --hostname "$2" --port "$3"' \
+    oc-phone "$PHONE_DIR/packages/opencode" "$ip" "$PORT" "$SELF" \
     >"$LOG_FILE" 2>&1 </dev/null &
   echo $! >"$PID_FILE"
   # Without the password the server answers 401; that is the sign it is up and protected.
@@ -225,7 +373,7 @@ start() {
   log "Ready."
   log "  On your phone (same Wi-Fi) open:  http://$ip:$PORT"
   log "  User name: opencode      Password: the one you chose"
-  project_hint
+  phone_hint
   log "  Stop it with:  $0 quit"
 }
 
@@ -251,7 +399,7 @@ stop_server() {
 status() {
   if running; then
     log "Running (PID $(cat "$PID_FILE")) at $(bound_url)"
-    project_hint
+    phone_hint
   else
     log "Not running."
   fi
@@ -263,6 +411,7 @@ case "${1:-help}" in
   status) status ;;
   password) choose_password ;;
   refresh) refresh ;;
+  updater) landing "${2:-0}" ;;
   help | -h | --help) usage ;;
   *)
     echo "Unknown command: ${1:-(none)}"
