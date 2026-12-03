@@ -2,9 +2,10 @@
 #
 # oc-phone.sh -- use your opencode sessions from a phone's browser on the same Wi-Fi.
 #
-# Starts a second opencode server from this from-source build, bound to this computer's
-# Wi-Fi address and protected by a password you choose. It works on the same data as the
-# desktop app (oc-desktop.sh), which is not touched and keeps running.
+# Starts a second opencode server from this from-source build, protected by a password you
+# choose, and announces it on the Wi-Fi under a fixed name (opencode.local) that keeps
+# working when this computer's address changes. It works on the same data as the desktop
+# app (oc-desktop.sh), which is not touched and keeps running.
 #
 # The server runs from a separate checkout of this repo (PHONE_DIR) that also holds the
 # built web page, so nothing is built inside the folder the desktop app is running from.
@@ -21,8 +22,10 @@ DESKTOP_STATE_DIR="${OC_PHONE_DESKTOP_STATE:-$HOME/.config/ai.opencode.desktop.d
 RUN_DIR="${OC_PHONE_STATE:-$HOME/.local/state/oc-phone}"
 PASSWORD_FILE="$RUN_DIR/password"
 PID_FILE="$RUN_DIR/server.pid"
+PORT_FILE="$RUN_DIR/server.port"
 LOG_FILE="$RUN_DIR/server.log"
-PORT="${OC_PHONE_PORT:-4096}"
+# phones find the server as NAME.local; that ending is the one phones look up on the Wi-Fi itself
+NAME="${OC_PHONE_NAME:-opencode}"
 UI_MAP="$PHONE_DIR/packages/opencode/node_modules/opencode-web-ui.gen.ts"
 LANDING="$PHONE_DIR/packages/app/dist/oc-phone.js"
 
@@ -45,22 +48,46 @@ Usage:
   ./oc-phone.sh help       Show this help.
 
 Notes:
-  * On the phone: open the printed address, user name "opencode", your password.
-    It opens on the session that is active in the desktop app, with your project
+  * On the phone: open http://opencode.local (the name follows this computer when its
+    address changes), user name "opencode", your password. Then use the browser's
+    "Add to Home screen" and you never type it again.
+  * It opens on the session that is active in the desktop app, with your project
     folders already added. Reload the page to see what the desktop has done since.
+  * Without a port in the address the server must use port 80, which the system allows
+    after this one-time command (then 'quit' and 'start'):
+      echo net.ipv4.ip_unprivileged_port_start=80 | sudo tee /etc/sysctl.d/90-oc-phone.conf && sudo sysctl --system
+    Until then the address is http://opencode.local:4096
   * Anyone on the same network can reach the port, but nothing works without the password.
-  * Traffic is plain http: use it on your home Wi-Fi only, and 'quit' elsewhere.
+  * Traffic is plain http: it is for your home Wi-Fi. If this computer joins another
+    Wi-Fi while the phone server runs, it stops by itself.
   * It is a second opencode process on the same data as the desktop app: do not run the
     same session from the phone and the desktop at the same time.
 USAGE
 }
 
+# this computer's current address on the network (only for display and for the name)
 lan_ip() {
-  if [ -n "${OC_PHONE_BIND:-}" ]; then
-    echo "$OC_PHONE_BIND"
+  local ip
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
+  [ -n "$ip" ] || ip="$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1)"
+  echo "$ip"
+}
+
+# Port 80 lets the phone leave the port out of the address; a normal program may open it
+# only when the system allows low ports (see 'help').
+pick_port() {
+  if [ -n "${OC_PHONE_PORT:-}" ]; then
+    echo "$OC_PHONE_PORT"
     return
   fi
-  ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1
+  local floor
+  floor="$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || echo 1024)"
+  if [ "$floor" -le 80 ] && ! ss -ltnH "sport = :80" | grep -q .; then echo 80; else echo 4096; fi
+}
+
+# http://NAME.local, with the port only when it is not the default one
+url_for() {
+  if [ "$2" = "80" ]; then echo "http://$1"; else echo "http://$1:$2"; fi
 }
 
 running() {
@@ -69,8 +96,6 @@ running() {
   pid="$(cat "$PID_FILE" 2>/dev/null)"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
-
-bound_url() { grep -a -o 'http://[0-9.]*:[0-9]*' "$LOG_FILE" 2>/dev/null | tail -1; }
 
 phone_hint() {
   local id title
@@ -83,12 +108,15 @@ phone_hint() {
 # Writes dist/oc-phone.js, a small script the web page runs first. It adds the folders that
 # hold sessions as projects (a fresh browser has none) and, when the app is opened at its
 # root, goes to the session that is active in the desktop app.
-# With a PID argument it keeps the file current until that process is gone.
+# With a PID argument it stays until that process is gone and also: keeps the file current,
+# keeps NAME.local pointing at this computer's current address, and stops the phone server
+# when this computer joins a Wi-Fi other than the one it was started on.
 landing() {
-  python3 - "$DESKTOP_STATE_DIR" "$DATA_DIR/opencode.db" "$LANDING" "${1:-0}" <<'PY'
-import glob, json, os, re, sqlite3, sys, time
+  python3 - "$DESKTOP_STATE_DIR" "$DATA_DIR/opencode.db" "$LANDING" "${1:-0}" "${2:-}" "${3:-}" <<'PY'
+import glob, json, os, re, signal, sqlite3, subprocess, sys, time
 
 state_dir, db_path, out, parent = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+announce, home_wifi = sys.argv[5], sys.argv[6]
 
 LOGIC = r"""
 ;(function () {
@@ -183,7 +211,60 @@ if parent == 0:
     write(current())
     sys.exit(0)
 
-seen, checked = None, 0.0
+
+def say(text):
+    print("oc-phone: " + text, flush=True)
+
+
+def run(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def address():
+    match = re.search(r" src (\S+)", run("ip", "-4", "route", "get", "1.1.1.1"))
+    return match.group(1) if match else None
+
+
+class Announcer:
+    """Keeps <name> (a .local name) pointing at this computer's current address, through Avahi."""
+
+    def __init__(self, name):
+        self.name, self.group, self.published, self.problem = name, None, None, None
+
+    def update(self, ip):
+        try:
+            import dbus
+
+            if self.group is not None and ip == self.published:
+                # raises when Avahi was restarted and forgot the entry; 3 means another device has the name
+                if int(self.group.GetState()) == 3 and self.problem != "taken":
+                    self.problem = "taken"
+                    say(f"the name {self.name} is already used by another device on this network")
+                return
+            if self.group is None:
+                bus = dbus.SystemBus()
+                server = dbus.Interface(bus.get_object("org.freedesktop.Avahi", "/"), "org.freedesktop.Avahi.Server")
+                self.group = dbus.Interface(bus.get_object("org.freedesktop.Avahi", server.EntryGroupNew()), "org.freedesktop.Avahi.EntryGroup")
+            else:
+                self.group.Reset()
+            if ip:
+                # all interfaces, IPv4, and no reverse record: that one belongs to the computer's own name
+                self.group.AddAddress(dbus.Int32(-1), dbus.Int32(0), dbus.UInt32(16), self.name, ip)
+                self.group.Commit()
+            self.published, self.problem = ip, None
+            say(f"{self.name} -> {ip or 'nothing, no network right now'}")
+        except Exception as error:  # dbus or Avahi missing, or Avahi restarted: start over on the next round
+            self.group, self.published = None, None
+            if self.problem != str(error):
+                self.problem = str(error)
+                say(f"cannot announce {self.name}: {str(error)[:160]}")
+
+
+announcer = Announcer(announce) if announce else None
+seen, checked, rounds = None, 0.0, 0
 while True:
     try:
         os.kill(parent, 0)
@@ -197,6 +278,14 @@ while True:
             seen, checked = stamp, time.time()
         except (OSError, sqlite3.Error):
             pass
+    if rounds % 3 == 0:
+        if announcer:
+            announcer.update(address())
+        wifi = run("iwgetid", "-r").strip() if home_wifi else ""
+        if wifi and wifi != home_wifi:
+            say(f"this computer moved from Wi-Fi '{home_wifi}' to '{wifi}': stopping the phone server")
+            os.killpg(os.getpgrp(), signal.SIGTERM)
+    rounds += 1
     time.sleep(2)
 PY
 }
@@ -312,7 +401,7 @@ prepare_landing() {
 start() {
   mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
   if running; then
-    log "Already running (PID $(cat "$PID_FILE")) at $(bound_url). Run 'quit' first."
+    log "Already running (PID $(cat "$PID_FILE")). Run 'quit' first."
     return 0
   fi
   if [ ! -d "$PHONE_DIR/packages/opencode" ]; then
@@ -331,35 +420,46 @@ start() {
   if [ ! -s "$PASSWORD_FILE" ]; then
     choose_password || return 1
   fi
-  local ip
+  local ip port bind probe announce wifi
   ip="$(lan_ip)"
   if [ -z "$ip" ]; then
     log "NOT starting: this computer has no network address right now."
     return 1
   fi
-  if ss -ltnH "sport = :$PORT" | grep -q .; then
-    log "NOT starting: port $PORT is already in use."
+  port="$(pick_port)"
+  if ss -ltnH "sport = :$port" | grep -q .; then
+    log "NOT starting: port $port is already in use."
     return 1
   fi
+  # All addresses, so the server stays reachable when the router hands out a new one.
+  bind="${OC_PHONE_BIND:-0.0.0.0}"
+  probe="$bind"
+  announce="$NAME.local"
+  wifi="$(iwgetid -r 2>/dev/null)"
+  case "$bind" in
+    0.0.0.0) probe=127.0.0.1 ;;
+    127.* | localhost) announce="" wifi="" ;; # reachable from this computer only: nothing to announce
+  esac
   prepare_landing || return 1
   if ! grep -q '"oc-phone.js"' "$UI_MAP"; then
     write_ui_map >/dev/null || return 1
   fi
-  log "Starting the phone server on http://$ip:$PORT ..."
+  log "Starting the phone server ..."
   # setsid -> own session/process group so 'quit' can take down the whole tree
   # OPENCODE_DISABLE_CHANNEL_DB=1 -> the same opencode.db as the desktop app
-  # 'updater' keeps the landing file current; it runs in the same group and never sees the password
+  # 'updater' is the helper described at landing(); same group, and it never sees the password
   OPENCODE_SERVER_PASSWORD="$(cat "$PASSWORD_FILE")" setsid env -u GIT_PAGER -u GIT_EDITOR -u COPILOT_AGENT \
     OPENCODE_DISABLE_CHANNEL_DB=1 MODELS_DEV_API_JSON="$PHONE_DIR/packages/opencode/test/tool/fixtures/models-api.json" \
-    bash -c 'env -u OPENCODE_SERVER_PASSWORD "$4" updater $$ & cd "$1" && exec bun run src/index.ts serve --hostname "$2" --port "$3"' \
-    oc-phone "$PHONE_DIR/packages/opencode" "$ip" "$PORT" "$SELF" \
+    bash -c 'env -u OPENCODE_SERVER_PASSWORD "$4" updater $$ "$5" "$6" & cd "$1" && exec bun run src/index.ts serve --hostname "$2" --port "$3"' \
+    oc-phone "$PHONE_DIR/packages/opencode" "$bind" "$port" "$SELF" "$announce" "$wifi" \
     >"$LOG_FILE" 2>&1 </dev/null &
   echo $! >"$PID_FILE"
+  echo "$port" >"$PORT_FILE"
   # Without the password the server answers 401; that is the sign it is up and protected.
   local i=0 code=""
   while [ "$i" -lt 90 ]; do
     running || break
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$ip:$PORT/" 2>/dev/null)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$probe:$port/" 2>/dev/null)"
     [ "$code" = "401" ] && break
     sleep 1
     i=$((i + 1))
@@ -371,10 +471,26 @@ start() {
     return 1
   fi
   log "Ready."
-  log "  On your phone (same Wi-Fi) open:  http://$ip:$PORT"
+  where "$port" "$announce"
   log "  User name: opencode      Password: the one you chose"
   phone_hint
+  if [ "$port" != "80" ] && [ -z "${OC_PHONE_PORT:-}" ]; then
+    log "  To drop the ':$port' from the address, run this once, then 'quit' and 'start':"
+    log "    echo net.ipv4.ip_unprivileged_port_start=80 | sudo tee /etc/sysctl.d/90-oc-phone.conf && sudo sysctl --system"
+  fi
   log "  Stop it with:  $0 quit"
+}
+
+# the address lines shared by 'start' and 'status'
+where() {
+  local port="$1" name="$2" ip
+  ip="$(lan_ip)"
+  if [ -n "$name" ]; then
+    log "  On your phone (same Wi-Fi) open:  $(url_for "$name" "$port")"
+    log "  If the phone cannot find that name: $(url_for "${ip:-this computer}" "$port")"
+  else
+    log "  Reachable from this computer only:  $(url_for "${OC_PHONE_BIND:-127.0.0.1}" "$port")"
+  fi
 }
 
 stop_server() {
@@ -393,15 +509,19 @@ stop_server() {
   else
     log "The phone server is not running."
   fi
-  rm -f "$PID_FILE"
+  rm -f "$PID_FILE" "$PORT_FILE"
 }
 
 status() {
   if running; then
-    log "Running (PID $(cat "$PID_FILE")) at $(bound_url)"
+    local name="$NAME.local"
+    case "${OC_PHONE_BIND:-}" in 127.* | localhost) name="" ;; esac
+    log "Running (PID $(cat "$PID_FILE"))."
+    where "$(cat "$PORT_FILE" 2>/dev/null || echo 4096)" "$name"
     phone_hint
   else
     log "Not running."
+    grep -a 'oc-phone: this computer moved' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/^oc-phone: /[oc-phone]   Last time: /'
   fi
 }
 
@@ -411,7 +531,7 @@ case "${1:-help}" in
   status) status ;;
   password) choose_password ;;
   refresh) refresh ;;
-  updater) landing "${2:-0}" ;;
+  updater) landing "${2:-0}" "${3:-}" "${4:-}" ;;
   help | -h | --help) usage ;;
   *)
     echo "Unknown command: ${1:-(none)}"
