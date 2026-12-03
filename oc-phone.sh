@@ -10,7 +10,7 @@
 # The server runs from a separate checkout of this repo (PHONE_DIR) that also holds the
 # built web page, so nothing is built inside the folder the desktop app is running from.
 #
-# Usage:  ./oc-phone.sh {start|quit|status|password|refresh|help}
+# Usage:  ./oc-phone.sh {start|quit|status|no-port|password|refresh|help}
 
 # --- paths / config ---
 REPO_DIR="$HOME/opencode"
@@ -43,6 +43,8 @@ Usage:
                            first time) and print the address to open on the phone.
   ./oc-phone.sh quit       Stop the phone server.
   ./oc-phone.sh status     Show whether it is running, and its address.
+  ./oc-phone.sh no-port    Make the address work without a port (asks for your password
+                           once), then restart the phone server.
   ./oc-phone.sh password   Choose a new password (used from the next start).
   ./oc-phone.sh refresh    Rebuild the phone copy after this build changed.
   ./oc-phone.sh help       Show this help.
@@ -53,10 +55,10 @@ Notes:
     "Add to Home screen" and you never type it again.
   * It opens on the session that is active in the desktop app, with your project
     folders already added. Reload the page to see what the desktop has done since.
-  * Without a port in the address the server must use port 80, which the system allows
-    after this one-time command (then 'quit' and 'start'):
-      echo net.ipv4.ip_unprivileged_port_start=80 | sudo tee /etc/sysctl.d/90-oc-phone.conf && sudo sysctl --system
-    Until then the address is http://opencode.local:4096
+  * Without a port in the address the server must use port 80, which normal programs
+    may not open until 'no-port' has been run once. Until then the address is
+    http://opencode.local:4096. To undo it later:
+      sudo rm /etc/sysctl.d/90-oc-phone.conf && sudo sysctl -w net.ipv4.ip_unprivileged_port_start=1024
   * Anyone on the same network can reach the port, but nothing works without the password.
   * Traffic is plain http: it is for your home Wi-Fi. If this computer joins another
     Wi-Fi while the phone server runs, it stops by itself.
@@ -475,10 +477,28 @@ start() {
   log "  User name: opencode      Password: the one you chose"
   phone_hint
   if [ "$port" != "80" ] && [ -z "${OC_PHONE_PORT:-}" ]; then
-    log "  To drop the ':$port' from the address, run this once, then 'quit' and 'start':"
-    log "    echo net.ipv4.ip_unprivileged_port_start=80 | sudo tee /etc/sysctl.d/90-oc-phone.conf && sudo sysctl --system"
+    log "  To drop the ':$port' from the address, run once:  $0 no-port"
   fi
   log "  Stop it with:  $0 quit"
+}
+
+# Browsers leave the port out only for port 80, and the system reserves ports below 1024.
+# This lowers that limit to 80 (kept across restarts of the computer), then restarts the server.
+no_port() {
+  local conf=/etc/sysctl.d/90-oc-phone.conf
+  if [ "$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || echo 1024)" -gt 80 ]; then
+    log "This lets normal programs on this computer open port 80, so the address needs no port."
+    log "It needs your password once (sudo)."
+    echo "net.ipv4.ip_unprivileged_port_start=80" | sudo tee "$conf" >/dev/null && sudo sysctl -q -p "$conf"
+    if [ "$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || echo 1024)" -gt 80 ]; then
+      log "Not changed; the address keeps its port."
+      return 1
+    fi
+  else
+    log "Port 80 is already allowed on this computer."
+  fi
+  if running; then stop_server; fi
+  start
 }
 
 # the address lines shared by 'start' and 'status'
@@ -529,6 +549,7 @@ case "${1:-help}" in
   start) start ;;
   quit | stop) stop_server ;;
   status) status ;;
+  no-port) no_port ;;
   password) choose_password ;;
   refresh) refresh ;;
   updater) landing "${2:-0}" "${3:-}" "${4:-}" ;;
