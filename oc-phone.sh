@@ -158,6 +158,21 @@ LOGIC = r"""
       history.replaceState(null, "", "/server/" + server + "/session/" + state.session + location.search + location.hash)
     }
   } catch (error) {}
+  // The prompt box is marked autocomplete="off"; the browser passes that to the phone keyboard as
+  // "no suggestions", and keyboards then hide their toolbar, which is where voice input lives.
+  try {
+    var pending = false
+    var relax = function () {
+      pending = false
+      var boxes = document.querySelectorAll('[data-component="prompt-input"][autocomplete="off"]')
+      for (var i = 0; i < boxes.length; i++) boxes[i].removeAttribute("autocomplete")
+    }
+    new MutationObserver(function () {
+      if (pending) return
+      pending = true
+      requestAnimationFrame(relax)
+    }).observe(document.documentElement, { childList: true, subtree: true })
+  } catch (error) {}
 })()
 """
 
